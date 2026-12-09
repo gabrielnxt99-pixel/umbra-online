@@ -4,6 +4,20 @@ const REPO = "gabrielnxt99-pixel/UMBRA";
 const NOME_VALIDO = /^[A-Za-z0-9_]{3,16}$/;
 const CAPA_VALIDA = /^[A-Za-z0-9_:.\-]{0,64}$/;
 
+const COSM_CHAVES = ["aura", "wings", "pet", "gloves"];
+const COSM_VALOR = /^[a-z0-9_]{0,24}$/;
+
+// cosmeticos escolhidos: { aura: "umbra", wings: "dragon_umbra", pet: "dragons", gloves: "city" }
+function limparCosm(c) {
+  const out = {};
+  if (!c || typeof c !== "object") return out;
+  for (const k of COSM_CHAVES) {
+    const v = String(c[k] || "");
+    if (v && COSM_VALOR.test(v)) out[k] = v;
+  }
+  return out;
+}
+
 function limparCapa(c) {
   c = String(c || "");
   return CAPA_VALIDA.test(c) ? c : "";
@@ -37,14 +51,16 @@ export class Lobby extends DurableObject {
   estado(excluir) {
     const online = new Set();
     const capes = {};
+    const cosm = {};
     for (const ws of this.ctx.getWebSockets()) {
       if (ws === excluir) continue;
       const a = ws.deserializeAttachment();
       if (!a || !a.nome) continue;
       online.add(a.nome);
       if (a.capa) capes[a.nome] = a.capa;
+      if (a.cosm && Object.keys(a.cosm).length) cosm[a.nome] = a.cosm;
     }
-    return { online: [...online].sort(), capes };
+    return { online: [...online].sort(), capes, cosm };
   }
 
   enviarParaTodos(obj, excluir) {
@@ -68,6 +84,10 @@ export class Lobby extends DurableObject {
       a.capa = limparCapa(dados.cape);
       ws.serializeAttachment(a);
       this.enviarParaTodos({ type: "capes", ...this.estado() });
+    } else if (dados.type === "cosm") {
+      a.cosm = limparCosm(dados.cosm);
+      ws.serializeAttachment(a);
+      this.enviarParaTodos({ type: "cosm", ...this.estado() });
     } else if (dados.type === "list") {
       ws.send(JSON.stringify({ type: "online", ...this.estado() }));
     }
