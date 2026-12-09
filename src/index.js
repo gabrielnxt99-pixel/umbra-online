@@ -129,7 +129,7 @@ export default {
     if (url.pathname === "/update") {
       const r = await fetch("https://api.github.com/repos/" + REPO + "/releases/latest", {
         headers: { "User-Agent": "umbra-online", "Accept": "application/vnd.github+json" },
-        cf: { cacheTtl: 60, cacheEverything: true },
+        cf: { cacheTtl: 10, cacheEverything: true },
       });
       if (!r.ok) return Response.json({ error: "github " + r.status }, { status: 502 });
       const j = await r.json();
