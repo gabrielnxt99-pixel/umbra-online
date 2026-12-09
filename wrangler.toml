@@ -1,0 +1,12 @@
+name = "umbra-online"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+
+[[durable_objects.bindings]]
+name = "LOBBY"
+class_name = "Lobby"
+
+# No plano grátis o Durable Object precisa ser do tipo SQLite
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Lobby"]
