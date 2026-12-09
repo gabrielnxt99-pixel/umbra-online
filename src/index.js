@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 
+const REPO = "gabrielnxt99-pixel/UMBRA";
 const NOME_VALIDO = /^[A-Za-z0-9_]{3,16}$/;
 const CAPA_VALIDA = /^[A-Za-z0-9_:.\-]{0,64}$/;
 
@@ -101,6 +102,34 @@ export default {
 
     if (url.pathname === "/online") {
       return sala.fetch(request);
+    }
+
+    // Atualizacao do client passando pela Cloudflare (o Java antigo do Minecraft
+    // as vezes nao consegue conectar direto no GitHub por causa dos certificados).
+    if (url.pathname === "/update") {
+      const r = await fetch("https://api.github.com/repos/" + REPO + "/releases/latest", {
+        headers: { "User-Agent": "umbra-online", "Accept": "application/vnd.github+json" },
+        cf: { cacheTtl: 60, cacheEverything: true },
+      });
+      if (!r.ok) return Response.json({ error: "github " + r.status }, { status: 502 });
+      const j = await r.json();
+      const build = parseInt(String(j.tag_name || "").replace(/\D/g, ""), 10) || 0;
+      return Response.json({ build, url: j.html_url });
+    }
+
+    if (url.pathname === "/download") {
+      const build = parseInt(url.searchParams.get("build") || "", 10);
+      const alvo = build > 0
+        ? "https://github.com/" + REPO + "/releases/download/build-" + build + "/UMBRA-Client.jar"
+        : "https://github.com/" + REPO + "/releases/latest/download/UMBRA-Client.jar";
+      const r = await fetch(alvo, { headers: { "User-Agent": "umbra-online" }, redirect: "follow" });
+      if (!r.ok) return new Response("download falhou: " + r.status, { status: 502 });
+      return new Response(r.body, {
+        headers: {
+          "Content-Type": "application/java-archive",
+          "Content-Disposition": "attachment; filename=UMBRA-Client.jar",
+        },
+      });
     }
 
     return new Response("UMBRA online - ok");
