@@ -4,7 +4,7 @@ const REPO = "gabrielnxt99-pixel/UMBRA";
 const NOME_VALIDO = /^[A-Za-z0-9_]{3,16}$/;
 const CAPA_VALIDA = /^[A-Za-z0-9_:.\-]{0,64}$/;
 
-const COSM_CHAVES = ["aura", "wings", "pet", "gloves"];
+const COSM_CHAVES = ["aura", "wings", "pet", "gloves", "hat", "acc"];
 const COSM_VALOR = /^[a-z0-9_]{0,24}$/;
 
 // cosmeticos escolhidos: { aura: "umbra", wings: "dragon_umbra", pet: "dragons", gloves: "city" }
