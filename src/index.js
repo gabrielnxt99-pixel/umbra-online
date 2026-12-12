@@ -52,6 +52,37 @@ function limparCapa(c) {
   return CAPA_VALIDA.test(c) ? c : "";
 }
 
+// ---------- admin e banimento ----------
+// A chave de admin fica so no secret ADMIN_KEY do Worker (wrangler secret put ADMIN_KEY).
+// O client manda a chave no cabecalho X-Umbra-Key; nick nunca da permissao.
+const IID_VALIDO = /^[0-9a-fA-F-]{36}$/;
+const TENTATIVAS_MAX = 5;          // chaves erradas por IP...
+const TENTATIVAS_JANELA = 60000;   // ...a cada 1 minuto
+const ULTIMAS_MAX = 2000;          // "ultimas conexoes conhecidas" (nick -> ultimo ID e IP)
+const FECHA_BANIDO = 4003, FECHA_KICK = 4001;
+
+function limparIid(i) {
+  i = String(i || "");
+  return IID_VALIDO.test(i) ? i.toLowerCase() : "";
+}
+
+// Compara em tempo constante: tira o SHA-256 das duas (mesmo tamanho) e usa timingSafeEqual
+async function chaveConfere(dada, certa) {
+  if (!dada || !certa) return false;
+  const enc = new TextEncoder();
+  const [a, b] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(dada)),
+    crypto.subtle.digest("SHA-256", enc.encode(certa)),
+  ]);
+  return crypto.subtle.timingSafeEqual(a, b);
+}
+
+// motivo curto e sem quebra de linha (o motivo tambem vai no fechamento, que aceita no maximo 123 bytes)
+function limparMotivo(m) {
+  m = String(m || "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 80);
+  return m || "sem motivo";
+}
+
 // Uma unica "sala" global com a conexao de todos os jogadores do UMBRA.
 // Guarda o nome e a capa escolhida de cada um.
 export class Lobby extends DurableObject {
@@ -80,13 +111,177 @@ export class Lobby extends DurableObject {
       return new Response("nome invalido", { status: 400 });
     }
     const capa = limparCapa(url.searchParams.get("cape"));
+    const iid = limparIid(url.searchParams.get("iid"));
+    const ip = request.headers.get("CF-Connecting-IP") || "";
+    const agora = Date.now();
+
+    // chave de admin (opcional): se estiver errada, a conexao segue como usuario comum
+    const chave = request.headers.get("X-Umbra-Key") || "";
+    let admin = false, chaveInvalida = false;
+    if (chave) {
+      if (await this.tentativasEsgotadas(ip, agora)) {
+        chaveInvalida = true; // chutou demais: nem confere
+      } else if (await chaveConfere(chave, this.env.ADMIN_KEY)) {
+        admin = true;
+      } else {
+        chaveInvalida = true;
+        await this.contarTentativa(ip, agora);
+      }
+    }
 
     const [cliente, servidor] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(servidor);
-    servidor.serializeAttachment({ nome, capa });
+
+    // banido pelo nick, pelo ID de instalacao ou pelo IP: recusa com o motivo
+    const ban = admin ? null : await this.banDe(nome, iid, ip);
+    if (ban) {
+      servidor.serializeAttachment({ fora: true });
+      try { servidor.send(JSON.stringify({ type: "banned", reason: ban.motivo })); } catch {}
+      try { servidor.close(FECHA_BANIDO, "banido: " + ban.motivo); } catch {}
+      return new Response(null, { status: 101, webSocket: cliente });
+    }
+
+    servidor.serializeAttachment({ nome, capa, iid, ip, admin });
+    await this.lembrar(nome, iid, ip, agora);
+    if (admin) servidor.send(JSON.stringify({ type: "admin_ok" }));
+    else if (chaveInvalida) servidor.send(JSON.stringify({ type: "admin_invalido" }));
 
     this.enviarParaTodos({ type: "join", name: nome, ...this.estado() });
+    await this.talvezLimpar(agora);
     return new Response(null, { status: 101, webSocket: cliente });
+  }
+
+  // ---------- tentativas de chave errada por IP ----------
+  async tentativasEsgotadas(ip, agora) {
+    const t = await this.ctx.storage.get("tent:" + ip);
+    return !!t && agora - t.t0 < TENTATIVAS_JANELA && t.n >= TENTATIVAS_MAX;
+  }
+
+  async contarTentativa(ip, agora) {
+    const k = "tent:" + ip;
+    let t = await this.ctx.storage.get(k);
+    if (!t || agora - t.t0 >= TENTATIVAS_JANELA) t = { n: 0, t0: agora };
+    t.n++;
+    await this.ctx.storage.put(k, t);
+  }
+
+  // ---------- lista de banidos (fica no armazenamento do Durable Object: nao some quando o Worker reinicia) ----------
+  // [{ nick: "minusculo", iid: "...", ip: "...", motivo: "...", t: 123 }]
+  async bans() {
+    return (await this.ctx.storage.get("bans")) || [];
+  }
+
+  async banDe(nome, iid, ip) {
+    const n = nome.toLowerCase();
+    for (const b of await this.bans()) {
+      if (b.nick === n || (iid && b.iid === iid) || (ip && b.ip === ip)) return b;
+    }
+    return null;
+  }
+
+  // ultima conexao conhecida de cada nick (para banir ID e IP mesmo com o nick offline)
+  async lembrar(nome, iid, ip, agora) {
+    const k = "ult:" + nome.toLowerCase();
+    const antes = await this.ctx.storage.get(k);
+    if (antes && antes.iid === iid && antes.ip === ip && agora - antes.t < 86400000) return;
+    await this.ctx.storage.put(k, { iid, ip, t: agora });
+  }
+
+  // conexoes abertas (que ainda nao estao saindo) desse nick
+  conexoesDe(nick) {
+    const n = nick.toLowerCase();
+    const out = [];
+    for (const ws of this.ctx.getWebSockets()) {
+      const a = ws.deserializeAttachment();
+      if (a && !a.fora && a.nome && a.nome.toLowerCase() === n) out.push([ws, a]);
+    }
+    return out;
+  }
+
+  // tira a conexao da sala: avisa o motivo e fecha (o "leave" sai no webSocketClose)
+  derrubar(ws, a, tipo, motivo, codigo) {
+    a.fora = true;
+    ws.serializeAttachment(a);
+    try { ws.send(JSON.stringify({ type: tipo, reason: motivo })); } catch {}
+    try { ws.close(codigo, (tipo === "banned" ? "banido: " : "kick: ") + motivo); } catch {}
+  }
+
+  // ---------- comandos de admin: toda a checagem de permissao acontece aqui ----------
+  async comandoAdmin(ws, a, dados) {
+    const responder = (ok, text) => {
+      try { ws.send(JSON.stringify({ type: "admin_resp", cmd: String(dados.cmd || ""), ok, text })); } catch {}
+    };
+    if (!a.admin) return responder(false, "Sem permissão.");
+
+    const cmd = String(dados.cmd || "");
+    const alvo = String(dados.nick || "").trim();
+    const motivo = limparMotivo(dados.reason);
+
+    if (cmd === "ban") {
+      if (!NOME_VALIDO.test(alvo)) return responder(false, "Nick inválido: " + alvo);
+      const n = alvo.toLowerCase();
+      const online = this.conexoesDe(alvo);
+      if (online.some(([, x]) => x.admin)) return responder(false, "Não dá para banir um admin.");
+      let iid = "", ip = "";
+      if (online.length) {
+        iid = online[0][1].iid || "";
+        ip = online[0][1].ip || "";
+      } else {
+        const ult = await this.ctx.storage.get("ult:" + n);
+        if (ult) { iid = ult.iid || ""; ip = ult.ip || ""; }
+      }
+      const lista = (await this.bans()).filter((b) => b.nick !== n);
+      lista.push({ nick: n, iid, ip, motivo, t: Date.now() });
+      await this.ctx.storage.put("bans", lista);
+
+      // derruba quem bate com o ban (o nick e, se tiver, o mesmo ID ou IP), menos admins
+      let derrubados = 0;
+      for (const w of this.ctx.getWebSockets()) {
+        const x = w.deserializeAttachment();
+        if (!x || x.fora || !x.nome || x.admin) continue;
+        if (x.nome.toLowerCase() === n || (iid && x.iid === iid) || (ip && x.ip === ip)) {
+          this.derrubar(w, x, "banned", motivo, FECHA_BANIDO);
+          derrubados++;
+        }
+      }
+      const pegou = ["nick"].concat(iid ? ["ID"] : [], ip ? ["IP"] : []).join(" + ");
+      return responder(true, alvo + " foi banido (" + pegou + "). Motivo: " + motivo
+        + (derrubados ? ". Conexões derrubadas: " + derrubados : ". Estava offline") + ".");
+    }
+
+    if (cmd === "unban") {
+      if (!alvo) return responder(false, "Use: /ub unban <nick>");
+      const n = alvo.toLowerCase();
+      const lista = await this.bans();
+      const resto = lista.filter((b) => b.nick !== n);
+      if (resto.length === lista.length) return responder(false, alvo + " não está banido.");
+      await this.ctx.storage.put("bans", resto);
+      return responder(true, alvo + " foi desbanido.");
+    }
+
+    if (cmd === "kick") {
+      if (!alvo) return responder(false, "Use: /ub kick <nick> [motivo]");
+      const online = this.conexoesDe(alvo);
+      if (!online.length) return responder(false, "Nick não encontrado online: " + alvo);
+      if (online.some(([, x]) => x.admin)) return responder(false, "Não dá para kickar um admin.");
+      for (const [w, x] of online) this.derrubar(w, x, "kicked", motivo, FECHA_KICK);
+      return responder(true, alvo + " foi kickado. Motivo: " + motivo + ".");
+    }
+
+    if (cmd === "bans") {
+      const lista = await this.bans();
+      if (!lista.length) return responder(true, "Nenhum jogador banido.");
+      return responder(true, "Banidos (" + lista.length + "): " + lista.map((b) => b.nick + " (" + b.motivo + ")").join(", "));
+    }
+
+    if (cmd === "anunciar") {
+      const texto = String(dados.text || "").replace(/[\r\n]+/g, " ").trim().slice(0, 200);
+      if (!texto) return responder(false, "Use: /ub anunciar <texto>");
+      this.enviarParaTodos({ type: "anuncio", name: a.nome, text: texto, ts: Date.now() });
+      return responder(true, "Anúncio enviado para " + this.estado().online.length + " jogador(es).");
+    }
+
+    return responder(false, "Comando desconhecido: " + cmd);
   }
 
   // { online: ["Nome1", ...], capes: { "Nome1": "eclipse", ... }, skins: { "Nome1": { h: "hash", s: true } } }
@@ -98,7 +293,7 @@ export class Lobby extends DurableObject {
     for (const ws of this.ctx.getWebSockets()) {
       if (ws === excluir) continue;
       const a = ws.deserializeAttachment();
-      if (!a || !a.nome) continue;
+      if (!a || !a.nome || a.fora) continue;
       online.add(a.nome);
       if (a.capa) capes[a.nome] = a.capa;
       if (a.cosm && Object.keys(a.cosm).length) cosm[a.nome] = a.cosm;
@@ -119,8 +314,11 @@ export class Lobby extends DurableObject {
     let dados;
     try { dados = JSON.parse(mensagem); } catch { return; }
     const a = ws.deserializeAttachment() || {};
+    if (a.fora || !a.nome) return; // banido ou kickado: nao aceita mais nada dessa conexao
 
-    if (dados.type === "chat") {
+    if (dados.type === "admin") {
+      await this.comandoAdmin(ws, a, dados);
+    } else if (dados.type === "chat") {
       const texto = String(dados.text || "").trim().slice(0, 200);
       if (!texto) return;
       this.enviarParaTodos({ type: "chat", name: a.nome, text: texto, ts: Date.now() });
@@ -174,6 +372,19 @@ export class Lobby extends DurableObject {
       if (!emUso.has(k) && agora - ((v && v.t) || 0) > SKIN_DIAS * 86400000) velhas.push(k);
     }
     for (let i = 0; i < velhas.length; i += 128) await this.ctx.storage.delete(velhas.slice(i, i + 128));
+
+    // tentativas de chave errada vencidas
+    const tent = await this.ctx.storage.list({ prefix: "tent:" });
+    const vencidas = [...tent].filter(([, v]) => !v || agora - v.t0 >= TENTATIVAS_JANELA).map(([k]) => k);
+    for (let i = 0; i < vencidas.length; i += 128) await this.ctx.storage.delete(vencidas.slice(i, i + 128));
+
+    // ultimas conexoes: guarda no maximo ULTIMAS_MAX (apaga as mais antigas)
+    const ult = [...(await this.ctx.storage.list({ prefix: "ult:" }))];
+    if (ult.length > ULTIMAS_MAX) {
+      ult.sort((x, y) => ((x[1] && x[1].t) || 0) - ((y[1] && y[1].t) || 0));
+      const sobra = ult.slice(0, ult.length - ULTIMAS_MAX).map(([k]) => k);
+      for (let i = 0; i < sobra.length; i += 128) await this.ctx.storage.delete(sobra.slice(i, i + 128));
+    }
   }
 
   async webSocketClose(ws, code) {
@@ -187,6 +398,7 @@ export class Lobby extends DurableObject {
   saiu(ws, code) {
     const { nome } = ws.deserializeAttachment() || {};
     try { ws.close(code === 1005 ? 1000 : code, "tchau"); } catch {}
+    if (!nome) return; // conexao recusada (banido): ninguem precisa saber
     this.enviarParaTodos({ type: "leave", name: nome, ...this.estado(ws) }, ws);
   }
 }
