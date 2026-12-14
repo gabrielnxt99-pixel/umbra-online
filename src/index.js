@@ -466,7 +466,7 @@ export class Lobby extends DurableObject {
     }
 
     if (cmd === "medalha" || cmd === "tirarmedalha") {
-      const id = String(dados.id || "").trim().toLowerCase();
+      const id = String(dados.id || dados.text || "").trim().toLowerCase();
       if (!NOME_VALIDO.test(alvo) || !MEDALHAS[id]) return responder(false, "Use: /ub " + cmd + " <nick> <medalha>. Ex.: testador, staff, secreta");
       const st = await this.stats(alvo);
       if (cmd === "medalha") {
