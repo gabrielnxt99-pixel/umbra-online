@@ -47,6 +47,15 @@ async function hashDe(b) {
   return [...d.slice(0, 16)].map((x) => x.toString(16).padStart(2, "0")).join("");
 }
 
+// servidor de Minecraft em que a pessoa esta (so o endereco, ex.: mc.exemplo.com).
+// "singleplayer" = mundo proprio, "" = no menu.
+const SERVIDOR_VALIDO = /^[a-z0-9][a-z0-9.\-]{0,79}(:[0-9]{1,5})?$/;
+function limparServidor(s) {
+  s = String(s || "").trim().toLowerCase();
+  if (s === "singleplayer") return s;
+  return SERVIDOR_VALIDO.test(s) ? s : "";
+}
+
 function limparCapa(c) {
   c = String(c || "");
   return CAPA_VALIDA.test(c) ? c : "";
@@ -290,6 +299,7 @@ export class Lobby extends DurableObject {
     const capes = {};
     const cosm = {};
     const skins = {};
+    const servers = {};
     for (const ws of this.ctx.getWebSockets()) {
       if (ws === excluir) continue;
       const a = ws.deserializeAttachment();
@@ -298,8 +308,9 @@ export class Lobby extends DurableObject {
       if (a.capa) capes[a.nome] = a.capa;
       if (a.cosm && Object.keys(a.cosm).length) cosm[a.nome] = a.cosm;
       if (a.skin && a.skin.h) skins[a.nome] = { h: a.skin.h, s: !!a.skin.s };
+      if (typeof a.sv === "string") servers[a.nome] = a.sv;
     }
-    return { online: [...online].sort(), capes, cosm, skins };
+    return { online: [...online].sort(), capes, cosm, skins, servers };
   }
 
   enviarParaTodos(obj, excluir) {
@@ -326,6 +337,12 @@ export class Lobby extends DurableObject {
       a.capa = limparCapa(dados.cape);
       ws.serializeAttachment(a);
       this.enviarParaTodos({ type: "capes", ...this.estado() });
+    } else if (dados.type === "server") {
+      const sv = limparServidor(dados.server);
+      if (a.sv === sv) return;
+      a.sv = sv;
+      ws.serializeAttachment(a);
+      this.enviarParaTodos({ type: "servers", ...this.estado() });
     } else if (dados.type === "cosm") {
       a.cosm = limparCosm(dados.cosm);
       ws.serializeAttachment(a);
