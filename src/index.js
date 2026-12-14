@@ -56,6 +56,61 @@ function limparServidor(s) {
   return SERVIDOR_VALIDO.test(s) ? s : "";
 }
 
+// ---------- conquistas e niveis ----------
+// raridade -> XP ganho ao desbloquear
+const XP_RAR = { comum: 20, incomum: 40, rara: 100, epica: 200, lendaria: 400 };
+// id -> [raridade, contador, meta]. Sem contador = medalha de evento (o client avisa) ou dada pelo servidor.
+const MEDALHAS = {
+  primeiros_passos: ["comum"], viciado: ["incomum", "tempo", 36000], veterano: ["rara", "tempo", 180000],
+  morador: ["epica", "tempo", 720000], eterno: ["lendaria", "tempo", 3600000], fiel: ["incomum", "dias", 7],
+  inabalavel: ["epica", "dias", 30], coruja: ["rara"], maratona: ["rara"],
+  primeiro_sangue: ["comum", "kills", 1], cacador: ["incomum", "kills", 100], matador: ["rara", "kills", 500],
+  ceifador: ["epica", "kills", 2500], deus_guerra: ["lendaria", "kills", 10000], imparavel: ["rara"], massacre: ["epica"],
+  combo_rei: ["rara"], combo_lendario: ["epica"], por_um_fio: ["rara"], vinganca: ["incomum"], intocavel: ["epica"],
+  duplo: ["rara"], triplo: ["epica"],
+  banquete_dourado: ["incomum", "macas", 100], perola_certeira: ["rara", "perolas", 500], alquimista: ["rara", "pocoes", 200],
+  quebra_tudo: ["epica", "blocos", 10000],
+  amigavel: ["comum"], popular: ["incomum"], influente: ["rara"], esquadrao: ["rara"], exercito: ["epica"],
+  voz_umbra: ["incomum", "msgs", 500], recrutador: ["rara"],
+  estiloso: ["comum"], colecionador: ["incomum", "texturas", 10], curador: ["rara", "texturas", 50],
+  conjunto_completo: ["rara"], fotografo: ["incomum", "prints", 50], paparazzi: ["rara", "prints", 500],
+  mascote: ["incomum"], fashion: ["rara"], engenheiro: ["incomum"],
+  nivel_10: ["incomum", "nivel", 10], nivel_25: ["rara", "nivel", 25], nivel_50: ["epica", "nivel", 50], nivel_100: ["lendaria", "nivel", 100],
+  fundador: ["lendaria"], staff: ["lendaria"], testador: ["epica"], aniversario: ["rara"], secreta: ["epica"],
+};
+// medalhas que o client pode avisar que conseguiu (as outras o servidor calcula ou da)
+const EVENTOS = new Set(["coruja", "maratona", "imparavel", "massacre", "combo_rei", "combo_lendario", "por_um_fio", "vinganca",
+  "intocavel", "duplo", "triplo", "amigavel", "popular", "influente", "esquadrao", "exercito", "recrutador", "estiloso",
+  "conjunto_completo", "mascote", "fashion", "secreta"]);
+
+// limites por segundo desde o ultimo envio (contra numeros inventados)
+const LIMITE_POR_SEG = { tempo: 1.05, kills: 1, macas: 1, perolas: 2, pocoes: 2, blocos: 20, prints: 1 };
+const FUNDADOR_ATE = Date.UTC(2027, 1, 1, 3, 0, 0); // ate 31/01/2027 23:59 (horario de Brasilia)
+const ANIVERSARIO = "12-09"; // 09/12: dia em que o UMBRA nasceu
+const ORDEM_RAR = { comum: 0, incomum: 1, rara: 2, epica: 3, lendaria: 4 };
+
+function diaBR(t) {
+  return new Date(t - 3 * 3600000).toISOString().slice(0, 10);
+}
+function xpDe(st) {
+  let xp = Math.floor((st.c.tempo || 0) / 60) * 2;
+  for (const id of Object.keys(st.m)) if (MEDALHAS[id]) xp += XP_RAR[MEDALHAS[id][0]];
+  return xp;
+}
+function nivelDe(xp) {
+  return Math.min(100, Math.floor(Math.sqrt(xp / 10)));
+}
+function topMedalhas(st) {
+  return Object.keys(st.m).filter((id) => MEDALHAS[id])
+    .sort((a, b) => (ORDEM_RAR[MEDALHAS[b][0]] - ORDEM_RAR[MEDALHAS[a][0]]) || (st.m[b] - st.m[a])).slice(0, 3);
+}
+
+// ---------- configs compartilhadas (.config) ----------
+const CFG_MAX = 64 * 1024;
+const CFG_DIAS = 30;
+const CFG_LETRAS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const CFG_CODIGO = /^[A-Z2-9]{6}$/;
+
 function limparCapa(c) {
   c = String(c || "");
   return CAPA_VALIDA.test(c) ? c : "";
@@ -150,14 +205,141 @@ export class Lobby extends DurableObject {
       return new Response(null, { status: 101, webSocket: cliente });
     }
 
-    servidor.serializeAttachment({ nome, capa, iid, ip, admin });
+    const novo = !(await this.ctx.storage.get("ult:" + nome.toLowerCase())) && !(await this.ctx.storage.get("st:" + nome.toLowerCase()));
+    const att = { nome, capa, iid, ip, admin, tSt: agora };
+    servidor.serializeAttachment(att);
     await this.lembrar(nome, iid, ip, agora);
+    // conquistas: dias seguidos, Fundador, Staff, Aniversario
+    try {
+      const st = await this.stats(nome);
+      const hoje = diaBR(agora), ontem = diaBR(agora - 86400000);
+      if (st.dia !== hoje) {
+        st.c.dias = st.dia === ontem ? (st.c.dias || 0) + 1 : 1;
+        st.dia = hoje;
+      }
+      const extra = ["primeiros_passos"];
+      if (agora < FUNDADOR_ATE) extra.push("fundador");
+      if (admin) extra.push("staff");
+      if (hoje.slice(5) === ANIVERSARIO) extra.push("aniversario");
+      const novas = this.recalcular(st, extra, agora);
+      await this.salvarStats(nome, st, servidor, att);
+      this.enviarStats(servidor, st, novas, nome);
+    } catch (e) {}
     if (admin) servidor.send(JSON.stringify({ type: "admin_ok" }));
     else if (chaveInvalida) servidor.send(JSON.stringify({ type: "admin_invalido" }));
 
-    this.enviarParaTodos({ type: "join", name: nome, ...this.estado() });
+    this.enviarParaTodos({ type: "join", name: nome, novo, ...this.estado() });
     await this.talvezLimpar(agora);
     return new Response(null, { status: 101, webSocket: cliente });
+  }
+
+  // ---------- conquistas ----------
+  async stats(nome) {
+    const st = (await this.ctx.storage.get("st:" + nome.toLowerCase())) || {};
+    st.c = st.c || {}; st.m = st.m || {}; st.tex = st.tex || [];
+    return st;
+  }
+
+  async salvarStats(nome, st, ws, a) {
+    await this.ctx.storage.put("st:" + nome.toLowerCase(), st);
+    if (ws && a) {
+      const xp = xpDe(st);
+      a.lv = nivelDe(xp);
+      a.top = topMedalhas(st);
+      ws.serializeAttachment(a);
+    }
+  }
+
+  /** calcula medalhas de contador e nivel; extra = ids que o servidor da agora. Devolve as novas. */
+  recalcular(st, extra, agora) {
+    const novas = [];
+    const dar = (id) => { if (MEDALHAS[id] && !st.m[id]) { st.m[id] = agora; novas.push(id); } };
+    for (const id of extra || []) dar(id);
+    st.c.texturas = st.tex.length;
+    for (let volta = 0; volta < 2; volta++) { // 2 voltas: medalha da XP que pode subir de nivel
+      const nivel = nivelDe(xpDe(st));
+      for (const [id, [, cont, meta]] of Object.entries(MEDALHAS)) {
+        if (!cont) continue;
+        const v = cont === "nivel" ? nivel : (st.c[cont] || 0);
+        if (v >= meta) dar(id);
+      }
+    }
+    return novas;
+  }
+
+  enviarStats(ws, st, novas, nome) {
+    const xp = xpDe(st), lv = nivelDe(xp);
+    const ini = 10 * lv * lv, fim = 10 * (lv + 1) * (lv + 1);
+    try { ws.send(JSON.stringify({ type: "stats", c: st.c, m: st.m, xp, lv, xpNivel: ini, xpProximo: fim, novas: novas || [] })); } catch {}
+    for (const id of novas || []) {
+      const rar = MEDALHAS[id][0];
+      if (rar === "epica" || rar === "lendaria") this.enviarParaTodos({ type: "conquista", name: nome, id, rar });
+    }
+  }
+
+  async receberStats(ws, a, dados) {
+    const agora = Date.now();
+    const st = await this.stats(a.nome);
+    const seg = Math.max(0, (agora - (a.tSt || agora)) / 1000) + 5;
+    a.tSt = agora;
+    const d = dados.d && typeof dados.d === "object" ? dados.d : {};
+    for (const [k, lim] of Object.entries(LIMITE_POR_SEG)) {
+      let v = Math.floor(Number(d[k]) || 0);
+      if (v <= 0) continue;
+      v = Math.min(v, Math.ceil(seg * lim));
+      st.c[k] = (st.c[k] || 0) + v;
+    }
+    if (Array.isArray(dados.tex)) {
+      const set = new Set(st.tex);
+      for (const t of dados.tex.slice(0, 50)) {
+        const id = String(t || "").slice(0, 40);
+        if (/^[a-z0-9_]+:[a-z0-9_]+$/.test(id)) set.add(id);
+        if (set.size >= 300) break;
+      }
+      st.tex = [...set];
+    }
+    const extra = [];
+    if (Array.isArray(dados.ev)) for (const id of dados.ev.slice(0, 20)) if (EVENTOS.has(id)) extra.push(id);
+    const novas = this.recalcular(st, extra, agora);
+    await this.salvarStats(a.nome, st, ws, a);
+    this.enviarStats(ws, st, novas, a.nome);
+    if (novas.length) this.enviarParaTodos({ type: "perfis", ...this.estado() });
+  }
+
+  // ---------- .config ----------
+  async guardarConfig(ws, a, dados) {
+    const data = String(dados.data || "");
+    if (!data || data.length > CFG_MAX) {
+      try { ws.send(JSON.stringify({ type: "cfg_erro", text: "Config vazia ou grande demais." })); } catch {}
+      return;
+    }
+    a.cfgs = (a.cfgs || 0) + 1;
+    if (a.cfgs > 10) {
+      try { ws.send(JSON.stringify({ type: "cfg_erro", text: "Muitas configs nesta conexao, espere um pouco." })); } catch {}
+      return;
+    }
+    ws.serializeAttachment(a);
+    let code = "";
+    for (let tent = 0; tent < 8; tent++) {
+      const b = new Uint8Array(6); crypto.getRandomValues(b);
+      code = [...b].map((x) => CFG_LETRAS[x % CFG_LETRAS.length]).join("");
+      if (!(await this.ctx.storage.get("cfg:" + code))) break;
+    }
+    const agora = Date.now();
+    await this.ctx.storage.put("cfg:" + code, { data, nome: a.nome, t: agora });
+    try { ws.send(JSON.stringify({ type: "cfg_code", code })); } catch {}
+    const st = await this.stats(a.nome);
+    const novas = this.recalcular(st, ["engenheiro"], agora);
+    if (novas.length) { await this.salvarStats(a.nome, st, ws, a); this.enviarStats(ws, st, novas, a.nome); }
+  }
+
+  async lerConfig(ws, dados) {
+    const code = String(dados.code || "").trim().toUpperCase();
+    const c = CFG_CODIGO.test(code) ? await this.ctx.storage.get("cfg:" + code) : null;
+    try {
+      if (!c) ws.send(JSON.stringify({ type: "cfg_erro", text: "Codigo " + code + " nao encontrado (vale 30 dias)." }));
+      else ws.send(JSON.stringify({ type: "cfg_data", code, nome: c.nome, data: c.data }));
+    } catch {}
   }
 
   // ---------- tentativas de chave errada por IP ----------
@@ -283,6 +465,25 @@ export class Lobby extends DurableObject {
       return responder(true, "Banidos (" + lista.length + "): " + lista.map((b) => b.nick + " (" + b.motivo + ")").join(", "));
     }
 
+    if (cmd === "medalha" || cmd === "tirarmedalha") {
+      const id = String(dados.id || "").trim().toLowerCase();
+      if (!NOME_VALIDO.test(alvo) || !MEDALHAS[id]) return responder(false, "Use: /ub " + cmd + " <nick> <medalha>. Ex.: testador, staff, secreta");
+      const st = await this.stats(alvo);
+      if (cmd === "medalha") {
+        if (st.m[id]) return responder(false, alvo + " ja tem a medalha " + id + ".");
+        const novas = this.recalcular(st, [id], Date.now());
+        const online = this.conexoesDe(alvo);
+        await this.salvarStats(alvo, st, online.length ? online[0][0] : null, online.length ? online[0][1] : null);
+        for (const [w] of online) this.enviarStats(w, st, novas, alvo);
+        return responder(true, "Medalha " + id + " dada para " + alvo + ".");
+      }
+      if (!st.m[id]) return responder(false, alvo + " nao tem a medalha " + id + ".");
+      delete st.m[id];
+      const online = this.conexoesDe(alvo);
+      await this.salvarStats(alvo, st, online.length ? online[0][0] : null, online.length ? online[0][1] : null);
+      for (const [w] of online) this.enviarStats(w, st, [], alvo);
+      return responder(true, "Medalha " + id + " tirada de " + alvo + ".");
+    }
     if (cmd === "anunciar") {
       const texto = String(dados.text || "").replace(/[\r\n]+/g, " ").trim().slice(0, 200);
       if (!texto) return responder(false, "Use: /ub anunciar <texto>");
@@ -300,6 +501,7 @@ export class Lobby extends DurableObject {
     const cosm = {};
     const skins = {};
     const servers = {};
+    const perfis = {};
     for (const ws of this.ctx.getWebSockets()) {
       if (ws === excluir) continue;
       const a = ws.deserializeAttachment();
@@ -309,8 +511,9 @@ export class Lobby extends DurableObject {
       if (a.cosm && Object.keys(a.cosm).length) cosm[a.nome] = a.cosm;
       if (a.skin && a.skin.h) skins[a.nome] = { h: a.skin.h, s: !!a.skin.s };
       if (typeof a.sv === "string") servers[a.nome] = a.sv;
+      if (typeof a.lv === "number") perfis[a.nome] = { lv: a.lv, top: a.top || [] };
     }
-    return { online: [...online].sort(), capes, cosm, skins, servers };
+    return { online: [...online].sort(), capes, cosm, skins, servers, perfis };
   }
 
   enviarParaTodos(obj, excluir) {
@@ -333,6 +536,19 @@ export class Lobby extends DurableObject {
       const texto = String(dados.text || "").trim().slice(0, 200);
       if (!texto) return;
       this.enviarParaTodos({ type: "chat", name: a.nome, text: texto, ts: Date.now() });
+      const st = await this.stats(a.nome);
+      st.c.msgs = (st.c.msgs || 0) + 1;
+      const novas = this.recalcular(st, [], Date.now());
+      await this.salvarStats(a.nome, st, ws, a);
+      if (novas.length) this.enviarStats(ws, st, novas, a.nome);
+    } else if (dados.type === "stats") {
+      await this.receberStats(ws, a, dados);
+    } else if (dados.type === "stats_get") {
+      this.enviarStats(ws, await this.stats(a.nome), [], a.nome);
+    } else if (dados.type === "cfg_put") {
+      await this.guardarConfig(ws, a, dados);
+    } else if (dados.type === "cfg_get") {
+      await this.lerConfig(ws, dados);
     } else if (dados.type === "cape") {
       a.capa = limparCapa(dados.cape);
       ws.serializeAttachment(a);
@@ -391,6 +607,9 @@ export class Lobby extends DurableObject {
     for (let i = 0; i < velhas.length; i += 128) await this.ctx.storage.delete(velhas.slice(i, i + 128));
 
     // tentativas de chave errada vencidas
+    const cfgs = await this.ctx.storage.list({ prefix: "cfg:" });
+    const cfgVelhas = [...cfgs].filter(([, v]) => !v || agora - (v.t || 0) > CFG_DIAS * 86400000).map(([k]) => k);
+    for (let i = 0; i < cfgVelhas.length; i += 128) await this.ctx.storage.delete(cfgVelhas.slice(i, i + 128));
     const tent = await this.ctx.storage.list({ prefix: "tent:" });
     const vencidas = [...tent].filter(([, v]) => !v || agora - v.t0 >= TENTATIVAS_JANELA).map(([k]) => k);
     for (let i = 0; i < vencidas.length; i += 128) await this.ctx.storage.delete(vencidas.slice(i, i + 128));
