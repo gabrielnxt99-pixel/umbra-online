@@ -101,6 +101,9 @@ function nivelDe(xp) {
   return Math.min(100, Math.floor(Math.sqrt(xp / 10)));
 }
 function topMedalhas(st) {
+  // vitrine escolhida pelo jogador (ate 3 que ele tem); sem vitrine, as 3 mais raras
+  const vit = (st.vit || []).filter((id) => st.m[id] && MEDALHAS[id]).slice(0, 3);
+  if (vit.length) return vit;
   return Object.keys(st.m).filter((id) => MEDALHAS[id])
     .sort((a, b) => (ORDEM_RAR[MEDALHAS[b][0]] - ORDEM_RAR[MEDALHAS[a][0]]) || (st.m[b] - st.m[a])).slice(0, 3);
 }
@@ -270,7 +273,7 @@ export class Lobby extends DurableObject {
   enviarStats(ws, st, novas, nome) {
     const xp = xpDe(st), lv = nivelDe(xp);
     const ini = 10 * lv * lv, fim = 10 * (lv + 1) * (lv + 1);
-    try { ws.send(JSON.stringify({ type: "stats", c: st.c, m: st.m, xp, lv, xpNivel: ini, xpProximo: fim, novas: novas || [] })); } catch {}
+    try { ws.send(JSON.stringify({ type: "stats", c: st.c, m: st.m, xp, lv, xpNivel: ini, xpProximo: fim, vit: st.vit || [], novas: novas || [] })); } catch {}
     for (const id of novas || []) {
       const rar = MEDALHAS[id][0];
       if (rar === "epica" || rar === "lendaria") this.enviarParaTodos({ type: "conquista", name: nome, id, rar });
@@ -543,6 +546,13 @@ export class Lobby extends DurableObject {
       if (novas.length) this.enviarStats(ws, st, novas, a.nome);
     } else if (dados.type === "stats") {
       await this.receberStats(ws, a, dados);
+    } else if (dados.type === "vitrine") {
+      const st = await this.stats(a.nome);
+      const ids = Array.isArray(dados.ids) ? dados.ids.map((x) => String(x || "")) : [];
+      st.vit = [...new Set(ids)].filter((id) => MEDALHAS[id] && st.m[id]).slice(0, 3);
+      await this.salvarStats(a.nome, st, ws, a);
+      this.enviarStats(ws, st, [], a.nome);
+      this.enviarParaTodos({ type: "perfis", ...this.estado() });
     } else if (dados.type === "stats_get") {
       this.enviarStats(ws, await this.stats(a.nome), [], a.nome);
     } else if (dados.type === "cfg_put") {
